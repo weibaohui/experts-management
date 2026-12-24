@@ -363,6 +363,22 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
+function authErrorMessage(status) {
+  if (status === 401) return 'unauthorized'
+  if (status === 503) return 'authentication unavailable'
+  return 'forbidden'
+}
+
+function sendAuthError(res, status, message) {
+  const safe = status === 401 || status === 403 || status === 503 ? status : 403
+  res.writeHead(safe, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  const error = typeof message === 'string' && message !== '' ? message : authErrorMessage(safe)
+  res.end(JSON.stringify({ error }))
+}
+
 function contentTypeFor(p) {
   const ext = p.slice(p.lastIndexOf('.') + 1).toLowerCase()
   const map = { md: 'text/markdown; charset=utf-8', txt: 'text/plain; charset=utf-8', json: 'application/json; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', ts: 'text/typescript', tsx: 'text/typescript', css: 'text/css', html: 'text/html', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', yaml: 'text/yaml', yml: 'text/yaml' }
@@ -865,18 +881,67 @@ module.exports = {
     // 分享执行：进程内 agents 服务（静态注入，apply 时已就绪）。动态 ctx.inject
     // 在 apply 内不触发是平台 gotcha（skills-management 同款教训）——改静态捕获
     const shareServices = { agents: ctx.agents, agentDefaultModel: ctx.agentDefaultModel, sessions: ctx.sessions }
+
+    // 宿主信任栅栏：
+    // - 0.3.x 新宿主由 webServer 按路由 auth:'required' 完成认证，并把已认证的
+    //   PeerScope 作为 handler 最后一个参数传入；这里只校验 peer，绝不调用 0.3.x
+    //   已移除的 connection.requestRejection（也不调用 connection.admit）。
+    // - <= 0.2.2 旧宿主只传 (req, res)，继续用 connection.requestRejection；缺失
+    //   connection 的最小嵌入放行，requestRejection 抛错则 fail-closed 返回 403 JSON。
+    const resolveLegacyConnection = () => {
+      try {
+        if (typeof ctx.get === 'function') {
+          const viaGet = ctx.get('connection')
+          if (viaGet !== undefined) return viaGet
+        }
+      } catch {}
+      try { return ctx.connection } catch { return undefined }
+    }
+    const legacyAuthError = (req) => {
+      const connection = resolveLegacyConnection()
+      if (connection === undefined || connection === null) return undefined
+      if (typeof connection.requestRejection !== 'function') {
+        return { status: 403, message: 'forbidden: connection auth check unavailable' }
+      }
+      let rejection
+      try {
+        rejection = connection.requestRejection(req)
+      } catch (error) {
+        try { ctx.logger.warn(`experts-management: connection trust check failed: ${error && error.message || error}`) } catch {}
+        return { status: 403, message: 'forbidden: connection trust check failed' }
+      }
+      if (rejection === undefined || rejection === null) return undefined
+      const status = rejection === 401 || rejection === 403 || rejection === 503 ? rejection : 403
+      return { status, message: authErrorMessage(status) }
+    }
+    const peerAuthError = (peer) => {
+      if (peer === null || typeof peer !== 'object') {
+        return { status: 403, message: 'forbidden: authenticated peer required' }
+      }
+      const principal = peer.principal
+      if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
+        return { status: 403, message: 'forbidden: owner access required' }
+      }
+      if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
+        return { status: 401, message: 'unauthorized: peer is no longer active' }
+      }
+      return undefined
+    }
+
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/experts-management/api',
-      handler: async (req, res) => {
-    // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-    // 加浏览器认证，防止本机任意网页跨站调用。
-    const rejection = ctx.connection.requestRejection(req)
-    if (rejection !== undefined) {
-      res.writeHead(rejection)
-      res.end()
-      return
-    }
+      auth: 'required',
+      handler: async (req, res, ...hostArgs) => {
+        // 新宿主固定传 (req, res, peer)（peer 即使 missing 也占一个参数）；旧宿主
+        // 只传 (req, res)。按参数个数分流，避免在新宿主上触碰已移除的 API。
+        const authError = hostArgs.length > 0
+          ? peerAuthError(hostArgs[hostArgs.length - 1])
+          : legacyAuthError(req)
+        if (authError !== undefined) {
+          sendAuthError(res, authError.status, authError.message)
+          return
+        }
         try {
           const url = new URL(req.url || '/', 'http://dsh.local')
           const apiPath = url.pathname.replace(/\/+$/, '')

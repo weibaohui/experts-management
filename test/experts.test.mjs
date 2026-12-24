@@ -18,10 +18,30 @@ const {
 
 // ── HTTP handler harness（同 skills-management 测试样式）─────────────────
 
-function setupPlugin(config, snapshotSkills = [], rejection) {
+function setupPlugin(config, snapshotSkills = [], rejection, host = {}) {
   let handler
+  let route
   let registered
   let invalidations = 0
+  const authCalls = { requestRejection: 0, admit: 0 }
+  const hostMode = host.mode ?? 'legacy'
+  let connection
+  if (host.connection !== undefined) {
+    connection = host.connection
+  } else if (hostMode === 'legacy') {
+    connection = {
+      requestRejection: () => {
+        authCalls.requestRejection += 1
+        return rejection
+      },
+    }
+  } else {
+    // 新宿主 fixture 默认带上两个旧 API 探针：新宿主路径绝不能调用它们
+    connection = {
+      requestRejection: () => { authCalls.requestRejection += 1; return 403 },
+      admit: () => { authCalls.admit += 1; return { rejection: 403 } },
+    }
+  }
   const ctx = {
     skills: {
       registerProvider: (create) => {
@@ -29,32 +49,39 @@ function setupPlugin(config, snapshotSkills = [], rejection) {
       },
       snapshot: async () => ({ skills: snapshotSkills }),
     },
-    webServer: { register: (route) => { handler = route.handler } },
-    connection: { requestRejection: () => rejection },
+    webServer: { register: (registeredRoute) => { route = registeredRoute; handler = registeredRoute.handler } },
     effect: (fn) => fn(),
     logger: { warn: () => {} },
     settings: { register: (ns, schema, opts) => ({ get: () => ({ ...opts.base }), update: async () => {} }) },
   }
+  if (connection !== null) ctx.connection = connection
   plugin.apply(ctx, {
     builtinRepoDir: join(tmpdir(), 'dsh-experts-builtin-test-' + Math.random().toString(36).slice(2)),
     builtinSync: { syncOnStartup: false, autoSync: false },
     ...config,
   })
-  const call = async (method, url, body) => {
+  const call = async (method, url, body, options = {}) => {
     const req = new EventEmitter()
     req.method = method
     req.url = url
     req.headers = {}
     const chunks = []
     const res = {
-      writeHead(status) { chunks.status = status },
+      writeHead(status, headers) { chunks.status = status; chunks.headers = headers ?? {} },
       end(chunk) { chunks.body = chunk === undefined ? '' : String(chunk) },
     }
     if (body !== undefined) {
       setTimeout(() => { req.emit('data', Buffer.from(JSON.stringify(body))); req.emit('end') }, 30)
     }
-    await handler(req, res)
-    return { status: chunks.status, payload: chunks.body ? JSON.parse(chunks.body) : undefined }
+    const passPeer = options.passPeer !== undefined ? options.passPeer : hostMode === 'new'
+    const peer = Object.prototype.hasOwnProperty.call(options, 'peer') ? options.peer : host.peer
+    if (passPeer) await handler(req, res, peer)
+    else await handler(req, res)
+    let payload
+    if (chunks.body) {
+      try { payload = JSON.parse(chunks.body) } catch { /* callRaw 验证非 JSON 响应 */ }
+    }
+    return { status: chunks.status, headers: chunks.headers ?? {}, rawBody: chunks.body ?? '', payload }
   }
   const callRaw = (method, url, rawBody) => new Promise((fulfil, reject) => {
     const req = new EventEmitter()
@@ -71,7 +98,14 @@ function setupPlugin(config, snapshotSkills = [], rejection) {
     Promise.resolve(handler(req, res)).catch(reject)
     if (rawBody !== undefined) setTimeout(() => { req.emit('data', rawBody); req.emit('end') }, 30) // avatar 端点先 locate 再挂 body 监听，等它就绪
   })
-  return { call, callRaw, registered, getInvalidations: () => invalidations }
+  return {
+    call,
+    callRaw,
+    registered,
+    getRoute: () => route,
+    getAuthCalls: () => ({ ...authCalls }),
+    getInvalidations: () => invalidations,
+  }
 }
 
 // ── Fixture: 写一个 agent 型 + 一个 team 型专家 ─────────────────────────
@@ -724,4 +758,142 @@ test('every route sits behind the connection trust fence', async () => {
   const env = setupPlugin({}, [], 401)
   const res = await env.call('GET', '/experts-management/api')
   assert.equal(res.status, 401, 'unauthenticated listing is refused')
+  assert.match(res.headers['content-type'], /^application\/json/)
+  assert.equal(res.payload.error, 'unauthorized')
+})
+
+function ownerPeer() {
+  return { principal: { kind: 'owner' }, signal: new AbortController().signal }
+}
+
+function isolatedConfig(root) {
+  return {
+    builtinRepoDir: join(root, 'builtin'),
+    installedDir: join(root, 'installed'),
+  }
+}
+
+test('new host: route declares auth: required and owner peer is allowed without legacy auth calls', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-newhost-'))
+  try {
+    const env = setupPlugin(isolatedConfig(root), [], undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(env.getRoute().kind, 'prefix')
+    assert.equal(env.getRoute().path, '/experts-management/api')
+    assert.equal(env.getRoute().auth, 'required')
+    const res = await env.call('GET', '/experts-management/api')
+    assert.equal(res.status, 200)
+    assert.match(res.headers['content-type'], /^application\/json/)
+    assert.deepEqual(res.payload.sources.map((s) => s.key), ['dsh', 'builtin'])
+    assert.deepEqual(res.payload.mine, [])
+    assert.deepEqual(res.payload.builtin, [])
+    assert.deepEqual(res.payload.errors, [])
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('new host: missing, non-owner, or aborted peer returns readable JSON 403/401', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-peerdeny-'))
+  try {
+    const env = setupPlugin(isolatedConfig(root), [], undefined, { mode: 'new', peer: ownerPeer() })
+    const cases = [
+      { peer: undefined, status: 403, error: /peer/i },
+      { peer: null, status: 403, error: /peer/i },
+      { peer: {}, status: 403, error: /owner/i },
+      { peer: { principal: { kind: 'user' } }, status: 403, error: /owner/i },
+      { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, error: /unauthorized/i },
+    ]
+    for (const item of cases) {
+      const res = await env.call('GET', '/experts-management/api', undefined, { peer: item.peer })
+      assert.equal(res.status, item.status)
+      assert.match(res.headers['content-type'], /^application\/json/)
+      assert.match(res.headers['cache-control'], /no-store/)
+      assert.notEqual(res.rawBody, '', 'auth rejection must never be an empty body')
+      assert.equal(typeof res.payload.error, 'string')
+      assert.match(res.payload.error, item.error)
+    }
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy host: requestRejection allow/reject/throw yields JSON and throws fail closed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-legacyauth-'))
+  try {
+    const config = isolatedConfig(root)
+    const allowed = setupPlugin(config, [], undefined, { mode: 'legacy' })
+    const ok = await allowed.call('GET', '/experts-management/api')
+    assert.equal(ok.status, 200)
+    assert.match(ok.headers['content-type'], /^application\/json/)
+    assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
+
+    for (const status of [401, 403, 503]) {
+      const env = setupPlugin(config, [], status, { mode: 'legacy' })
+      const res = await env.call('GET', '/experts-management/api/available-skills')
+      assert.equal(res.status, status)
+      assert.match(res.headers['content-type'], /^application\/json/)
+      assert.match(res.headers['cache-control'], /no-store/)
+      assert.notEqual(res.rawBody, '', 'legacy rejection must never be an empty body')
+      assert.equal(typeof res.payload.error, 'string')
+      assert.match(res.payload.error, status === 401 ? /unauthorized/i : status === 503 ? /unavailable/i : /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    }
+
+    let calls = 0
+    const env = setupPlugin(config, [], undefined, {
+      mode: 'legacy',
+      connection: { requestRejection: () => { calls += 1; throw new Error('trust service exploded') } },
+    })
+    const res = await env.call('GET', '/experts-management/api')
+    assert.equal(res.status, 403)
+    assert.match(res.headers['content-type'], /^application\/json/)
+    assert.notEqual(res.rawBody, '')
+    assert.equal(typeof res.payload.error, 'string')
+    assert.match(res.payload.error, /trust check failed/i)
+    assert.equal(calls, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy host with missing connection stays allowed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-noconn-'))
+  try {
+    const env = setupPlugin(isolatedConfig(root), [], undefined, { mode: 'legacy', connection: null })
+    const res = await env.call('GET', '/experts-management/api')
+    assert.equal(res.status, 200)
+    assert.match(res.headers['content-type'], /^application\/json/)
+    assert.deepEqual(res.payload.mine, [])
+    assert.deepEqual(res.payload.errors, [])
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('/experts-management/api endpoints answer with JSON bodies', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-jsonapi-'))
+  try {
+    const env = setupPlugin(isolatedConfig(root), [], undefined, { mode: 'new', peer: ownerPeer() })
+    const checks = [
+      ['GET', '/experts-management/api', undefined, 200],
+      ['GET', '/experts-management/api/available-skills', undefined, 200],
+      ['GET', '/experts-management/api/share/status', undefined, 200],
+      ['GET', '/experts-management/api/detail?name=missing', undefined, 400],
+      ['GET', '/experts-management/api/not-found', undefined, 404],
+      ['POST', '/experts-management/api/install', {}, 400],
+    ]
+    for (const [method, url, body, expected] of checks) {
+      const res = await env.call(method, url, body)
+      assert.equal(res.status, expected, `${method} ${url}`)
+      assert.match(res.headers['content-type'], /^application\/json/, `${method} ${url}`)
+      assert.notEqual(res.rawBody, '', `${method} ${url}`)
+      assert.doesNotThrow(() => JSON.parse(res.rawBody), `${method} ${url}`)
+      assert.equal(typeof res.payload, 'object', `${method} ${url}`)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
