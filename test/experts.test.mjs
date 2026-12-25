@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rename, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile as execFileCb } from 'node:child_process'
@@ -92,9 +92,9 @@ function setupPlugin(config, snapshotSkills = [], rejection, host = {}) {
     const parts = []
     const out = { status: undefined }
     const res = new EventEmitter()
-    res.writeHead = (status) => { out.status = status }
+    res.writeHead = (status, headers) => { out.status = status; out.headers = headers ?? {} }
     res.write = (chunk) => { parts.push(Buffer.from(chunk)) }
-    res.end = (chunk) => { if (chunk !== undefined) parts.push(Buffer.from(chunk)); fulfil({ status: out.status, body: Buffer.concat(parts).toString('utf8') }) }
+    res.end = (chunk) => { if (chunk !== undefined) parts.push(Buffer.from(chunk)); fulfil({ status: out.status, headers: out.headers ?? {}, body: Buffer.concat(parts).toString('utf8') }) }
     Promise.resolve(handler(req, res)).catch(reject)
     if (rawBody !== undefined) setTimeout(() => { req.emit('data', rawBody); req.emit('end') }, 30) // avatar 端点先 locate 再挂 body 监听，等它就绪
   })
@@ -376,6 +376,68 @@ test('detail / agent-md / avatar / file endpoints serve and stay within the expe
     // 未知专家 400
     const missing = await env.call('GET', '/experts-management/api/detail?name=nope')
     assert.equal(missing.status, 400)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('missing avatar refs fall back without 404 (list/detail/endpoint + resource rename)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-avatar-'))
+  try {
+    const builtin = join(root, 'builtin', 'experts')
+    await mkdir(builtin, { recursive: true })
+    await writeExpert(builtin, 'with-avatar', { avatar: true })
+
+    const broken = await writeExpert(builtin, 'frontend-vue-expert')
+    const brokenPjPath = join(broken, '.codebuddy-plugin', 'plugin.json')
+    const brokenPj = JSON.parse(await readFile(brokenPjPath, 'utf8'))
+    brokenPj.avatar = 'avatars/expert.png'
+    await writeFile(brokenPjPath, JSON.stringify(brokenPj))
+
+    const team = await writeExpert(builtin, 'trading-agent', { team: true })
+    const teamPjPath = join(team, '.codebuddy-plugin', 'plugin.json')
+    const teamPj = JSON.parse(await readFile(teamPjPath, 'utf8'))
+    teamPj.avatar = 'avatars/team.png'
+    teamPj.members[0].avatar = 'avatars/team-lead.png'
+    teamPj.members[1].avatar = 'avatars/member-b.png'
+    await writeFile(teamPjPath, JSON.stringify(teamPj))
+
+    const env = setupPlugin({ builtinRepoDir: join(root, 'builtin'), installedDir: join(root, 'installed') })
+
+    const list = await env.call('GET', '/experts-management/api')
+    assert.equal(list.status, 200)
+    const byName = new Map(list.payload.builtin.map((e) => [e.name, e]))
+    assert.equal(byName.get('with-avatar').hasAvatar, true)
+    assert.equal(byName.get('frontend-vue-expert').hasAvatar, false)
+    assert.equal(byName.get('trading-agent').hasAvatar, false)
+
+    const detail = await env.call('GET', '/experts-management/api/detail?name=trading-agent&source=builtin')
+    assert.equal(detail.status, 200)
+    assert.equal(detail.payload.avatar, undefined)
+    assert.deepEqual(detail.payload.members.map((m) => m.avatar), [undefined, undefined])
+
+    const missing = await env.callRaw('GET', '/experts-management/api/avatar?name=frontend-vue-expert&source=builtin')
+    assert.equal(missing.status, 200)
+    assert.equal(missing.headers['content-type'], 'image/svg+xml; charset=utf-8')
+    assert.match(missing.body, /<svg /)
+    const missingMember = await env.callRaw('GET', '/experts-management/api/avatar?name=trading-agent&source=builtin&member=lead-a')
+    assert.equal(missingMember.status, 200)
+    assert.match(missingMember.body, /<svg /)
+
+    const ok = await env.callRaw('GET', '/experts-management/api/avatar?name=with-avatar&source=builtin')
+    assert.equal(ok.status, 200)
+    assert.equal(ok.body, 'PNGBYTES')
+
+    // 变异：把真实头像改名后，扫描与端点都自动回退且不 404
+    await rename(
+      join(builtin, 'with-avatar', 'avatars', 'expert.png'),
+      join(builtin, 'with-avatar', 'avatars', 'renamed.png'),
+    )
+    const list2 = await env.call('GET', '/experts-management/api')
+    assert.equal(list2.payload.builtin.find((e) => e.name === 'with-avatar').hasAvatar, false)
+    const renamed = await env.callRaw('GET', '/experts-management/api/avatar?name=with-avatar&source=builtin')
+    assert.equal(renamed.status, 200)
+    assert.match(renamed.body, /<svg /)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -51,6 +51,9 @@ const BUILTIN_SCAN_SKIP = new Set(['.git', 'node_modules'])
 const RANK_INSTALLED = 100
 const MAX_BODY_BYTES = 64 * 1024
 const DESCRIPTION_LIMIT = 140
+// 头像缺失/非法时的兜底图（内置专家数据可能引用不存在的 avatars/*.png）；
+// 端点永不 404，避免列表/详情出现破图与失败请求。
+const DEFAULT_AVATAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#e8eaed"/><circle cx="32" cy="24" r="11" fill="#9aa0a6"/><path d="M12 56c2-11 10-17 20-17s18 6 20 17" fill="#9aa0a6"/></svg>'
 // 同款正则见 skill/skill/src/index.ts SKILL_NAME —— 不合规的候选会让 registry 抛错
 const KEBAB_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 // 专家在宿主技能注册表里的名字前缀：expert-<plugin.name>，防与真实技能撞名
@@ -204,6 +207,17 @@ function resolveWithin(base, rel) {
   return undefined
 }
 
+/** 头像引用仅在目录内存在真实文件时保留，否则置空 → 前端走默认字形且不再请求。 */
+async function resolveAvatarRef(dir, rel) {
+  if (typeof rel !== 'string' || rel === '') return undefined
+  const full = resolveWithin(dir, rel)
+  if (full === undefined) return undefined
+  try {
+    const stat = await fsP.stat(full)
+    return stat.isFile() ? rel : undefined
+  } catch { return undefined }
+}
+
 /** WorkBuddy is_safe_expert_name 语义：目录名只拒绝路径分隔符、父级引用与控制字符（中文名合法）。 */
 function isSafeExpertName(name) {
   if (typeof name !== 'string' || name === '') return false
@@ -247,6 +261,13 @@ async function readExpertDir(root, dir, sourceKey) {
   let stat
   try { stat = await fsP.stat(pluginJsonPath) } catch { stat = undefined }
 
+  // 头像引用落地校验：内置数据可能引用了仓库里不存在的头像文件。
+  const avatar = await resolveAvatarRef(dir, head.avatar)
+  const members = []
+  for (const member of head.members) {
+    members.push({ ...member, avatar: await resolveAvatarRef(dir, member.avatar) })
+  }
+
   // agents 列表：plugin.agents 优先；缺失时扫描 agents/*.md 兜底（旧版 team 格式）
   let agentRels = head.agents
   if (agentRels === undefined) {
@@ -289,6 +310,8 @@ async function readExpertDir(root, dir, sourceKey) {
 
   return {
     ...head,
+    avatar,
+    members,
     source: sourceKey,
     dir,
     root,
@@ -396,6 +419,22 @@ async function sendFile(res, filePath) {
     res.on('close', () => fulfil())
     stream.on('end', () => fulfil())
   })
+}
+
+function sendDefaultAvatar(res) {
+  const body = Buffer.from(DEFAULT_AVATAR_SVG, 'utf8')
+  res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' })
+  res.end(body)
+}
+
+async function sendAvatarOrFallback(res, full) {
+  if (full !== undefined) {
+    try {
+      const stat = await fsP.stat(full)
+      if (stat.isFile()) { await sendFile(res, full); return }
+    } catch { /* 文件缺失：回退默认头像，不返回 404 */ }
+  }
+  sendDefaultAvatar(res)
 }
 
 async function countFilesAndSize(dir) {
@@ -1015,10 +1054,8 @@ module.exports = {
             } else {
               rel = expert.avatar
             }
-            if (rel === undefined) { res.writeHead(404); res.end(); return }
-            const full = resolveWithin(expert.dir, rel)
-            if (full === undefined) { res.writeHead(404); res.end(); return }
-            try { await sendFile(res, full) } catch { res.writeHead(404); res.end() }
+            const full = rel === undefined ? undefined : resolveWithin(expert.dir, rel)
+            await sendAvatarOrFallback(res, full)
             return
           }
 
