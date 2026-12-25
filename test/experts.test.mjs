@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rename, rm, stat } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rename, symlink, chmod, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile as execFileCb } from 'node:child_process'
@@ -438,6 +438,57 @@ test('missing avatar refs fall back without 404 (list/detail/endpoint + resource
     const renamed = await env.callRaw('GET', '/experts-management/api/avatar?name=with-avatar&source=builtin')
     assert.equal(renamed.status, 200)
     assert.match(renamed.body, /<svg /)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('avatar refs use realpath containment; unreadable files still return the default avatar', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-experts-avatar-link-'))
+  try {
+    const builtin = join(root, 'builtin', 'experts')
+    await mkdir(builtin, { recursive: true })
+
+    const escape = await writeExpert(builtin, 'escape-expert')
+    const escapeDir = join(escape, 'avatars')
+    await mkdir(escapeDir, { recursive: true })
+    const outside = join(root, 'outside.png')
+    await writeFile(outside, 'OUTSIDE')
+    await symlink(outside, join(escapeDir, 'expert.png'))
+    const escapePjPath = join(escape, '.codebuddy-plugin', 'plugin.json')
+    const escapePj = JSON.parse(await readFile(escapePjPath, 'utf8'))
+    escapePj.avatar = 'avatars/expert.png'
+    await writeFile(escapePjPath, JSON.stringify(escapePj))
+
+    const linked = await writeExpert(builtin, 'linked-expert')
+    const linkedDir = join(linked, 'avatars')
+    await mkdir(linkedDir, { recursive: true })
+    await writeFile(join(linkedDir, 'base.png'), 'IN_DIR')
+    await symlink('base.png', join(linkedDir, 'alias.png'))
+    const linkedPjPath = join(linked, '.codebuddy-plugin', 'plugin.json')
+    const linkedPj = JSON.parse(await readFile(linkedPjPath, 'utf8'))
+    linkedPj.avatar = 'avatars/alias.png'
+    await writeFile(linkedPjPath, JSON.stringify(linkedPj))
+
+    const unreadable = await writeExpert(builtin, 'unreadable-expert', { avatar: true })
+    await chmod(join(unreadable, 'avatars', 'expert.png'), 0o000)
+
+    const env = setupPlugin({ builtinRepoDir: join(root, 'builtin'), installedDir: join(root, 'installed') })
+
+    const list = await env.call('GET', '/experts-management/api')
+    const byName = new Map(list.payload.builtin.map((e) => [e.name, e]))
+    assert.equal(byName.get('escape-expert').hasAvatar, false)
+    assert.equal(byName.get('linked-expert').hasAvatar, true)
+
+    const escaped = await env.callRaw('GET', '/experts-management/api/avatar?name=escape-expert&source=builtin')
+    assert.equal(escaped.status, 200)
+    assert.match(escaped.body, /<svg /)
+    const linkedAvatar = await env.callRaw('GET', '/experts-management/api/avatar?name=linked-expert&source=builtin')
+    assert.equal(linkedAvatar.status, 200)
+    assert.equal(linkedAvatar.body, 'IN_DIR')
+    const unreadableAvatar = await env.callRaw('GET', '/experts-management/api/avatar?name=unreadable-expert&source=builtin')
+    assert.equal(unreadableAvatar.status, 200)
+    assert.match(unreadableAvatar.body, /<svg /)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

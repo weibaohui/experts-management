@@ -207,14 +207,16 @@ function resolveWithin(base, rel) {
   return undefined
 }
 
-/** 头像引用仅在目录内存在真实文件时保留，否则置空 → 前端走默认字形且不再请求。 */
+/** 头像引用仅在实际路径位于专家目录内且为文件时保留（覆盖符号链接与父目录链接）。 */
 async function resolveAvatarRef(dir, rel) {
   if (typeof rel !== 'string' || rel === '') return undefined
   const full = resolveWithin(dir, rel)
   if (full === undefined) return undefined
   try {
-    const stat = await fsP.stat(full)
-    return stat.isFile() ? rel : undefined
+    const [dirReal, fullReal, stat] = await Promise.all([fsP.realpath(dir), fsP.realpath(full), fsP.stat(full)])
+    if (!stat.isFile()) return undefined
+    const inside = fullReal === dirReal || fullReal.startsWith(dirReal + sep)
+    return inside ? rel : undefined
   } catch { return undefined }
 }
 
@@ -430,9 +432,16 @@ function sendDefaultAvatar(res) {
 async function sendAvatarOrFallback(res, full) {
   if (full !== undefined) {
     try {
-      const stat = await fsP.stat(full)
-      if (stat.isFile()) { await sendFile(res, full); return }
-    } catch { /* 文件缺失：回退默认头像，不返回 404 */ }
+      // 先读完再写响应头：文件 stat 后仍可能 EACCES / EIO，失败必须还能回退默认头像。
+      const body = await fsP.readFile(full)
+      res.writeHead(200, {
+        'content-type': contentTypeFor(full) ?? 'application/octet-stream',
+        'content-length': body.length,
+        'cache-control': 'no-store',
+      })
+      res.end(body)
+      return
+    } catch { /* 文件缺失/不可读：回退默认头像，不返回 404 */ }
   }
   sendDefaultAvatar(res)
 }
